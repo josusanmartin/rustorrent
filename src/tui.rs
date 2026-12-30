@@ -175,9 +175,16 @@ impl Tui {
                 let keep = match FILTERS[self.filter] {
                     "all" => true,
                     "active" => t.n("download_rate_bps") >= 1.0 || t.n("upload_rate_bps") >= 1.0,
-                    "downloading" => {
-                        matches!(state, "downloading" | "waiting" | "metadata" | "queued")
-                    }
+                    "downloading" => matches!(
+                        state,
+                        "downloading"
+                            | "waiting"
+                            | "metadata"
+                            | "checking"
+                            | "allocating"
+                            | "loading"
+                            | "queued"
+                    ),
                     "paused" => matches!(state, "paused" | "stopped" | "stopping"),
                     "done" => is_done(t),
                     other => state == other,

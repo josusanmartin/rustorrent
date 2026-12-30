@@ -30,6 +30,7 @@ pub struct Storage {
     #[cfg(windows)]
     root_directory: crate::windows_fs::PinnedDir,
     total_length: u64,
+    had_existing_data: bool,
     write_cache: Vec<WriteEntry>,
     write_cache_bytes: usize,
     write_cache_limit: usize,
@@ -174,6 +175,7 @@ pub enum Error {
     SymlinkNotAllowed,
     InsufficientDiskSpace,
     PayloadInUse,
+    Cancelled,
 }
 
 impl fmt::Display for Error {
@@ -188,6 +190,7 @@ impl fmt::Display for Error {
             Error::SymlinkNotAllowed => "symlinks are not allowed in torrent paths",
             Error::InsufficientDiskSpace => "insufficient disk space",
             Error::PayloadInUse => "torrent payload is already in use",
+            Error::Cancelled => "storage open cancelled",
         })
     }
 }
@@ -201,6 +204,7 @@ impl From<std::io::Error> for Error {
 }
 
 impl Storage {
+    #[cfg(test)]
     pub fn new(
         meta: &TorrentMeta,
         download_dir: &Path,
@@ -209,13 +213,31 @@ impl Storage {
         Self::new_with_file_renames(meta, download_dir, options, &[])
     }
 
+    #[cfg(test)]
     pub fn new_with_file_renames(
         meta: &TorrentMeta,
         download_dir: &Path,
         options: StorageOptions,
         file_renames: &[(usize, String)],
     ) -> Result<Self, Error> {
-        Self::open(meta, download_dir, options, file_renames, true)
+        Self::open(meta, download_dir, options, file_renames, true, || false)
+    }
+
+    pub fn new_with_file_renames_cancellable(
+        meta: &TorrentMeta,
+        download_dir: &Path,
+        options: StorageOptions,
+        file_renames: &[(usize, String)],
+        should_cancel: impl Fn() -> bool,
+    ) -> Result<Self, Error> {
+        Self::open(
+            meta,
+            download_dir,
+            options,
+            file_renames,
+            true,
+            should_cancel,
+        )
     }
 
     /// Open an existing payload without creating directories or files. This is
@@ -231,6 +253,7 @@ impl Storage {
             StorageOptions::default(),
             file_renames,
             false,
+            || false,
         )
     }
 
@@ -240,6 +263,7 @@ impl Storage {
         options: StorageOptions,
         file_renames: &[(usize, String)],
         create: bool,
+        should_cancel: impl Fn() -> bool,
     ) -> Result<Self, Error> {
         let mut layouts = build_layout(meta, download_dir)?;
         apply_saved_file_renames(&mut layouts, file_renames)?;
@@ -261,7 +285,12 @@ impl Storage {
         let root_directory =
             crate::windows_fs::PinnedDir::open(download_dir).map_err(windows_path_error)?;
         let mut entries = Vec::with_capacity(layouts.len());
+        let mut existing_lengths = Vec::with_capacity(layouts.len());
+        let mut had_existing_data = false;
         for layout in layouts {
+            if should_cancel() {
+                return Err(Error::Cancelled);
+            }
             #[cfg(unix)]
             let opened =
                 open_payload_file_unix(&root_directory, download_dir, &layout.path, create)?;
@@ -278,12 +307,15 @@ impl Storage {
                 open_payload_file(&layout.path, create)?
             };
             opened.file.try_lock().map_err(|_| Error::PayloadInUse)?;
-            if create && opened.file.metadata()?.len() > layout.length {
+            let existing_len = opened.file.metadata()?.len();
+            if create && existing_len > layout.length {
                 return Err(Error::Io(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
                     "existing file is larger than the torrent file; choose another download folder",
                 )));
             }
+            had_existing_data |= existing_len > 0;
+            existing_lengths.push(existing_len);
             entries.push(FileEntry {
                 path: layout.path,
                 offset: layout.offset,
@@ -297,14 +329,22 @@ impl Storage {
         validate_distinct_files(&entries)?;
         // Validate every path and file identity before changing any file size.
         if create && options.preallocate {
-            for entry in &entries {
-                entry.file.set_len(entry.length).map_err(|err| {
-                    if is_disk_full(&err) {
-                        Error::InsufficientDiskSpace
-                    } else {
-                        Error::Io(err)
-                    }
-                })?;
+            for (entry, &existing_len) in entries.iter().zip(&existing_lengths) {
+                if should_cancel() {
+                    return Err(Error::Cancelled);
+                }
+                // Skip files already sized to their target length: a no-op
+                // `set_len` still updates mtime on POSIX filesystems and
+                // would invalidate saved resume metadata on every restart.
+                if existing_len < entry.length {
+                    entry.file.set_len(entry.length).map_err(|err| {
+                        if is_disk_full(&err) {
+                            Error::InsufficientDiskSpace
+                        } else {
+                            Error::Io(err)
+                        }
+                    })?;
+                }
             }
         }
 
@@ -314,10 +354,17 @@ impl Storage {
             #[cfg(any(unix, windows))]
             root_directory,
             total_length,
+            had_existing_data,
             write_cache: Vec::new(),
             write_cache_bytes: 0,
             write_cache_limit: options.write_cache_bytes,
         })
+    }
+
+    /// True if any payload file already held non-zero bytes before this open
+    /// ran preallocation.
+    pub fn had_existing_data(&self) -> bool {
+        self.had_existing_data
     }
 
     pub fn file_count(&self) -> usize {
@@ -1894,6 +1941,56 @@ mod tests {
         #[cfg(windows)]
         assert!(is_disk_full(&std::io::Error::from_raw_os_error(112)));
         assert!(!is_disk_full(&std::io::Error::other("x")));
+    }
+
+    #[test]
+    fn preallocate_fresh_files_reports_no_existing_data_and_reopen_preserves_mtime() {
+        let dir = temp_dir("prealloc-mtime");
+        fs::create_dir_all(&dir).unwrap();
+        let meta = dummy_meta();
+        let options = StorageOptions {
+            preallocate: true,
+            write_cache_bytes: 0,
+        };
+        let path = {
+            let storage = Storage::new(&meta, &dir, options).unwrap();
+            assert!(!storage.had_existing_data());
+            let path = storage.file_path(0).unwrap().to_path_buf();
+            assert_eq!(fs::metadata(&path).unwrap().len(), 3);
+            path
+        };
+        let first_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let reopened = Storage::new(&meta, &dir, options).unwrap();
+        assert!(reopened.had_existing_data());
+        let second_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(first_mtime, second_mtime);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preallocate_respects_cancellation_before_sizing_remaining_files() {
+        let dir = temp_dir("prealloc-cancel");
+        fs::create_dir_all(&dir).unwrap();
+        let meta = many_file_meta(4, 16_384, 0);
+        let checks = std::cell::Cell::new(0usize);
+        let result = Storage::new_with_file_renames_cancellable(
+            &meta,
+            &dir,
+            StorageOptions {
+                preallocate: true,
+                write_cache_bytes: 0,
+            },
+            &[],
+            || {
+                let n = checks.get();
+                checks.set(n + 1);
+                n >= 5
+            },
+        );
+        assert!(matches!(result, Err(Error::Cancelled)));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `cargo test --release storage_io_benchmark -- --ignored --nocapture`

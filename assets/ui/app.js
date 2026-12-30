@@ -182,8 +182,8 @@ let G={},ready=false,view='library',filter=store.get('filter','all'),findText=st
 const T=new Map(),I=new Map(),rows=new Map(),dirty=new Set();
 let order=[],structural=false,raf=0,selected=null,expanded=new Set();
 try{expanded=new Set(JSON.parse(store.get('open','[]')))}catch(e){}
-const INIT=/^(queued|loading|fetching metadata|pending)$/;
-const LABELS={'fetching metadata':'Metadata',announcing:'Connecting','waiting for peers':'Waiting',deleting:'Removing',complete:'Verifying',seeding:'Verifying'};
+const INIT=/^(queued|loading|allocating|fetching metadata|pending)$/;
+const LABELS={'fetching metadata':'Metadata',allocating:'Allocating',checking:'Checking',loading:'Loading',announcing:'Connecting','waiting for peers':'Waiting',deleting:'Removing',complete:'Verifying',seeding:'Verifying'};
 // Derives the one visible state of a transfer from the raw engine status.
 function infoOf(t){
   const s=t.status||'',done=(t.total_pieces>0&&t.completed_pieces>=t.total_pieces)||(t.total_bytes>0&&t.completed_bytes>=t.total_bytes);
@@ -192,11 +192,14 @@ function infoOf(t){
   if(resume||s==='paused'||stopping){k='paused';label=stopping?'Stopping':s==='paused'||t.paused?'Paused':'Stopped'}
   else if(/error|failed/.test(s)){k='error';label='Error'}
   else if(s==='queued'){k='queued';label='Queued'}
-  else if(done){k='seeding';label='Seeding'}
+  else if(done&&s!=='checking'){k='seeding';label='Seeding'}
   if(k==='paused')note=stopping?'Stopping…':label;
   else if(k==='error')note='Needs attention';
   else if(k==='queued')note='Waiting for a free slot';
   else if(s==='fetching metadata')note='Fetching metadata from peers';
+  else if(s==='allocating')note='Allocating disk space';
+  else if(s==='checking')note='Checking existing files';
+  else if(s==='loading')note='Opening transfer';
   else if(k==='seeding')note=t.upload_rate_bps>0?`Sharing with ${plural(t.active_peers,'peer')}`:'Ready to share when peers ask';
   else if(s==='complete'||s==='seeding')note='Verifying pieces';
   else note=t.active_peers>0?`${plural(t.active_peers,'peer')} connected`:t.tracker_peers>0?'Finding reachable peers':'Looking for peers';

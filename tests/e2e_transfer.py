@@ -145,7 +145,7 @@ class App:
     def add(self, torrent, **options):
         result = self.post('/add-torrent?' + urlencode(options), torrent, 'application/x-bittorrent')
         tid = result['torrent_id']
-        wait_for(lambda: self.torrent(tid)['status'] not in ('queued', 'loading', ''))
+        wait_for(lambda: self.torrent(tid)['status'] not in ('queued', 'loading', 'allocating', 'checking', ''))
         return tid
 
     def torrent(self, tid):
@@ -518,6 +518,105 @@ class TransferTests(unittest.TestCase):
                 self.assertEqual(errors, [])
             finally:
                 proxy.shutdown()
+
+    def test_preallocate_fresh_skips_recheck_and_restart_preserves_mtime(self):
+        piece_len = 16384
+        piece0 = b'\x00' * piece_len
+        piece1 = b'\x2a' * piece_len
+        info = {
+            b'name': b'prealloc-zero.bin',
+            b'length': 2 * piece_len,
+            b'piece length': piece_len,
+            b'pieces': hashlib.sha1(piece0).digest() + hashlib.sha1(piece1).digest(),
+            b'private': 1,
+        }
+        torrent = bencode({b'info': info})
+        info_hash = hashlib.sha1(bencode(info)).digest()
+        tid = self.app.add(torrent, prealloc=1)
+        item = self.app.torrent(tid)
+        self.assertEqual(item['info_hash'], info_hash.hex())
+        # Brand-new preallocated files must not trigger a full readback that
+        # falsely marks all-zero pieces complete before any peer transfer.
+        self.assertEqual(item['completed_bytes'], 0)
+        payload_path = self.app.root / 'prealloc-zero.bin'
+        self.assertEqual(payload_path.stat().st_size, 2 * piece_len)
+
+        with self.app.peer(info_hash) as sock:
+            send(sock, 5, b'\x40')
+            send(sock, 1)
+            index, begin, size = next_block_request(sock)
+            self.assertEqual((index, begin, size), (1, 0, piece_len))
+            send(sock, 7, struct.pack('!II', index, begin) + piece1)
+            wait_for(lambda: self.app.torrent(tid)['completed_bytes'] == piece_len)
+
+        self.app.stop()
+        mtime_before = payload_path.stat().st_mtime_ns
+        time.sleep(0.05)
+        self.app.start(['--preallocate'])
+        restored = wait_for(lambda: next(
+            (t for t in self.app.get('/status')['torrents']
+             if t['info_hash'] == info_hash.hex() and t['files']),
+            None,
+        ))
+        self.assertEqual(payload_path.stat().st_mtime_ns, mtime_before)
+        self.assertEqual(restored['completed_bytes'], piece_len)
+
+        # Removing the resume file must still verify existing disk data.
+        self.app.stop()
+        for resume_file in (self.app.root / '.rustorrent').glob('*.resume*'):
+            resume_file.unlink()
+        self.app.start(['--preallocate'])
+        rechecked = wait_for(lambda: next(
+            (t for t in self.app.get('/status')['torrents']
+             if t['info_hash'] == info_hash.hex() and t['files']),
+            None,
+        ))
+        self.assertEqual(rechecked['completed_bytes'], 2 * piece_len)
+
+    def test_interrupted_startup_preserves_hash_selected_files_and_pause_state(self):
+        piece_len = 256 * 1024
+        file0 = bytes([0x5a]) * (8 * piece_len)
+        file1 = bytes([0x3c]) * 16384
+        joined = file0 + file1
+        pieces = b''.join(
+            hashlib.sha1(joined[i:i + piece_len]).digest()
+            for i in range(0, len(joined), piece_len)
+        )
+        info = {
+            b'name': b'resume-check-bundle',
+            b'piece length': piece_len,
+            b'pieces': pieces,
+            b'files': [
+                {b'length': len(file0), b'path': [b'keep.bin']},
+                {b'length': len(file1), b'path': [b'skip.bin']},
+            ],
+            b'private': 1,
+        }
+        torrent = bencode({b'info': info})
+        info_hash = hashlib.sha1(bencode(info)).digest()
+        bundle = self.app.root / 'resume-check-bundle'
+        bundle.mkdir()
+        (bundle / 'keep.bin').write_bytes(file0)
+
+        result = self.app.post('/add-torrent?paused=1&skip=1&prealloc=1', torrent, 'application/x-bittorrent')
+        tid = result['torrent_id']
+        # Hash and totals must be visible immediately once loaded.
+        wait_for(lambda: self.app.torrent(tid)['info_hash'] == info_hash.hex())
+        # Stop immediately (potentially mid-allocation/check) and restart.
+        self.app.stop()
+        self.app.start()
+        torrents = wait_for(lambda: self.app.get('/status')['torrents'] or None)
+        self.assertEqual(len(torrents), 1)
+        restored = wait_for(lambda: next(
+            (t for t in self.app.get('/status')['torrents']
+             if t['info_hash'] == info_hash.hex() and t['files']),
+            None,
+        ))
+        self.assertEqual(restored['info_hash'], info_hash.hex())
+        self.assertTrue(restored['paused'])
+        self.assertEqual(restored['files'][0]['priority'], 2)
+        self.assertEqual(restored['files'][1]['priority'], 0)
+        self.assertEqual(restored['completed_bytes'], len(file0))
 
 
 def holepunch_msg(kind, addr, code=0):
