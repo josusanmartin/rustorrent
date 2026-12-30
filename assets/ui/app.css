@@ -278,6 +278,7 @@ kbd{display:inline-block;padding:0 5px;border:1px solid var(--line2);border-bott
   .tabs{overflow-x:auto}
   .fl .li{grid-template-columns:minmax(0,1fr) 88px 28px;row-gap:0}
   .fl .li>.meta,.fl .li>.prog{display:none}
+  .fl .ren{opacity:1}
   .pad{padding:16px 12px 28px}
   .field{grid-template-columns:1fr}
   .field small{grid-column:1}
