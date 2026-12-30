@@ -474,10 +474,16 @@ pub fn state_label(t: &Json) -> &'static str {
         "error"
     } else if status == "queued" {
         "queued"
+    } else if status == "checking" {
+        "checking"
+    } else if status == "allocating" {
+        "allocating"
     } else if is_done(t) {
         "seeding"
     } else if status == "fetching metadata" {
         "metadata"
+    } else if status == "loading" {
+        "loading"
     } else if status == "announcing" || status.contains("waiting") {
         "waiting"
     } else {
@@ -1395,6 +1401,9 @@ mod tests {
             state_label(&t(r#"{"status":"fetching metadata"}"#)),
             "metadata"
         );
+        assert_eq!(state_label(&t(r#"{"status":"allocating"}"#)), "allocating");
+        assert_eq!(state_label(&t(r#"{"status":"checking"}"#)), "checking");
+        assert_eq!(state_label(&t(r#"{"status":"loading"}"#)), "loading");
         assert_eq!(
             state_label(&t(r#"{"status":"waiting for peers"}"#)),
             "waiting"

@@ -1991,13 +1991,14 @@ impl SessionStore {
         torrent_bytes: Vec<u8>,
         download_dir: &Path,
         preallocate: bool,
+        initial_paused: bool,
         initial_file_renames: &[(usize, String)],
     ) -> Result<(), String> {
         let normalized_renames = normalized_file_renames(initial_file_renames)
             .map_err(|_| "invalid storage claim file rename".to_string())?;
         let mut guard = lock_or_recover(&self.entries);
         let mut proposed = SessionEntry {
-            paused: false,
+            paused: initial_paused,
             info_hash,
             name,
             torrent_bytes,
@@ -2011,7 +2012,7 @@ impl SessionStore {
             pending_file_rename: None,
         };
         if let Some(previous) = guard.get(&info_hash) {
-            proposed.paused = previous.paused;
+            proposed.paused = previous.paused || initial_paused;
             proposed.label.clone_from(&previous.label);
             proposed.completion_state = previous.completion_state;
             proposed
@@ -3587,7 +3588,7 @@ fn add_command_request(
     } else {
         label
     };
-    enqueue_request_with_label(queue, ui_state, request, label);
+    enqueue_request_with_label(queue, ui_state, request, label, Some(info_hash));
     Ok(torrent_id)
 }
 
@@ -3976,7 +3977,7 @@ fn restore_session_entries(
         let mut request = request_from_session_entry(&entry, *next_id);
         request.preallocate |= startup_preallocation.contains(&entry.info_hash);
         *next_id = next_id.saturating_add(1);
-        enqueue_request_with_label(queue, ui_state, request, label);
+        enqueue_request_with_label(queue, ui_state, request, label, Some(entry.info_hash));
     }
 }
 
@@ -3992,9 +3993,10 @@ fn enqueue_request(
     queue: &mut VecDeque<TorrentRequest>,
     ui_state: &Option<Arc<Mutex<ui::UiState>>>,
     request: TorrentRequest,
+    info_hash: Option<[u8; 20]>,
 ) {
     let label = label_for_source(&request.source);
-    enqueue_request_with_label(queue, ui_state, request, label);
+    enqueue_request_with_label(queue, ui_state, request, label, info_hash);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4025,8 +4027,8 @@ fn enqueue_request_if_new(
         return false;
     }
     match label {
-        Some(label) => enqueue_request_with_label(queue, ui_state, request, label),
-        None => enqueue_request(queue, ui_state, request),
+        Some(label) => enqueue_request_with_label(queue, ui_state, request, label, Some(info_hash)),
+        None => enqueue_request(queue, ui_state, request, Some(info_hash)),
     }
     true
 }
@@ -4036,10 +4038,12 @@ fn enqueue_request_with_label(
     ui_state: &Option<Arc<Mutex<ui::UiState>>>,
     request: TorrentRequest,
     label: String,
+    info_hash: Option<[u8; 20]>,
 ) {
     let id = request.id;
     let download_dir = request.download_dir.display().to_string();
     let preallocate = request.preallocate;
+    let info_hash_hex = info_hash.map(|hash| hex(&hash));
     queue.push_back(request);
     update_ui(ui_state, |state| {
         state.queue_len = queue.len();
@@ -4047,6 +4051,11 @@ fn enqueue_request_with_label(
         update_torrent_entry(state, id, |torrent| {
             if torrent.name.is_empty() {
                 torrent.name = label.clone();
+            }
+            if torrent.info_hash.is_empty() {
+                if let Some(hash) = &info_hash_hex {
+                    torrent.info_hash = hash.clone();
+                }
             }
             if torrent.download_dir.is_empty() {
                 torrent.download_dir = download_dir.clone();
@@ -4580,6 +4589,7 @@ fn run_torrent_once(
         data.clone(),
         &request.download_dir,
         request.preallocate,
+        request.initial_options.paused,
         &saved_renames,
     )?;
     drop(storage_claim_operation);
@@ -4593,30 +4603,114 @@ fn run_torrent_once(
         meta.info.piece_length,
     )
     .map_err(|err| format!("priority error: {err}"))?;
+    // Persist initial file selections before preallocation or verification so
+    // an interrupted startup restores them without skipping disk verification.
+    if !request.initial_options.skip_files.is_empty() {
+        let saved_downloaded = resume_data.as_ref().map(|r| r.downloaded).unwrap_or(0);
+        let saved_uploaded = resume_data.as_ref().map(|r| r.uploaded).unwrap_or(0);
+        let saved_peers = resume_data
+            .as_ref()
+            .map(|r| r.peers.clone())
+            .unwrap_or_default();
+        save_resume_data(
+            &resume_path,
+            meta.info_hash,
+            meta.info.piece_length,
+            Vec::new(),
+            &file_priorities,
+            Vec::new(),
+            saved_downloaded,
+            saved_uploaded,
+            saved_peers,
+            &saved_renames,
+        )?;
+    }
+    let trackers = collect_trackers(&meta);
+    let initial_paused = session_store
+        .get(meta.info_hash)
+        .is_some_and(|entry| entry.paused);
+    let wanted_bytes = pieces.wanted_bytes();
+    let wanted_pieces = pieces.wanted_pieces();
+    let tracker_urls: Vec<String> = trackers
+        .http
+        .iter()
+        .chain(trackers.udp.iter())
+        .cloned()
+        .collect();
+    let prepare_status = if request.preallocate {
+        "allocating"
+    } else {
+        "loading"
+    };
+    update_ui(ui_state, |state| {
+        state.name = name.clone();
+        state.info_hash = hex(&meta.info_hash);
+        state.download_dir = request.download_dir.display().to_string();
+        state.total_pieces = wanted_pieces;
+        state.completed_pieces = 0;
+        state.total_bytes = wanted_bytes;
+        state.completed_bytes = 0;
+        state.preallocate = request.preallocate;
+        state.status = prepare_status.to_string();
+        state.last_error.clear();
+        state.current_id = Some(request.id);
+        update_torrent_entry(state, request.id, |torrent| {
+            torrent.name = name.clone();
+            torrent.info_hash = hex(&meta.info_hash);
+            torrent.download_dir = request.download_dir.display().to_string();
+            torrent.preallocate = request.preallocate;
+            torrent.status = prepare_status.to_string();
+            torrent.total_bytes = wanted_bytes;
+            torrent.completed_bytes = 0;
+            torrent.total_pieces = wanted_pieces;
+            torrent.completed_pieces = 0;
+            torrent.paused = initial_paused;
+            torrent.last_error.clear();
+            torrent.trackers = tracker_urls.clone();
+            torrent.label = request.initial_label.clone();
+            torrent.meta_version = meta.meta_version;
+        });
+    });
     let storage_options = storage::StorageOptions {
         preallocate: request.preallocate,
         write_cache_bytes: args.write_cache_bytes,
     };
-    let mut storage = if saved_renames.is_empty() {
-        storage::Storage::new(&meta, &request.download_dir, storage_options)
-    } else {
-        storage::Storage::new_with_file_renames(
-            &meta,
-            &request.download_dir,
-            storage_options,
-            &saved_renames,
-        )
-    }
-    .map_err(|err| format!("storage error: {err}"))?;
+    let mut storage = storage::Storage::new_with_file_renames_cancellable(
+        &meta,
+        &request.download_dir,
+        storage_options,
+        &saved_renames,
+        || torrent_stop_requested(cancel),
+    )
+    .map_err(|err| match err {
+        storage::Error::Cancelled => "torrent load cancelled".to_string(),
+        other => format!("storage error: {other}"),
+    })?;
+    cancelled()?;
     let peer_id = generate_peer_id();
 
-    let resume = resume_from_storage(
+    if resume_data.is_some() || storage.had_existing_data() {
+        update_ui(ui_state, |state| {
+            if state.current_id == Some(request.id) {
+                state.status = "checking".to_string();
+            }
+            update_torrent_entry(state, request.id, |torrent| {
+                torrent.status = "checking".to_string();
+            });
+        });
+    }
+    let resume = resume_from_storage_with_progress(
         &mut pieces,
         &mut storage,
         meta.info.piece_length,
         &file_spans,
         resume_data.as_ref(),
         cancel,
+        &mut |completed_pieces, completed_bytes| {
+            update_ui(ui_state, |state| {
+                set_torrent_completion_ui(state, request.id, completed_pieces, completed_bytes);
+            });
+        },
     )
     .map_err(|err| format!("resume error: {err}"))?;
     // A cancelled verification leaves an incomplete bitfield; never start
@@ -4675,9 +4769,6 @@ fn run_torrent_once(
     let file_priorities = Arc::new(Mutex::new(file_priorities));
     let downloaded = Arc::new(AtomicU64::new(resume_downloaded));
     let uploaded = Arc::new(AtomicU64::new(resume_uploaded));
-    if request.initial_options.paused {
-        session_store.set_paused(meta.info_hash, true)?;
-    }
     let paused_flag = Arc::new(AtomicBool::new(
         session_store
             .get(meta.info_hash)
@@ -4704,7 +4795,6 @@ fn run_torrent_once(
     }
     let mut ui_files = build_ui_files(&file_spans, &pieces, &lock_or_recover(&file_priorities));
     apply_ui_file_renames(&mut ui_files, &initial_renames);
-    let trackers = collect_trackers(&meta);
     let web_seeds = if args.proxy.is_none() {
         collect_web_seeds(&meta)
     } else {
@@ -8699,6 +8789,7 @@ struct ResumeFileStat {
     mtime: u64,
 }
 
+#[cfg(test)]
 fn resume_from_storage(
     pieces: &mut piece::PieceManager,
     storage: &mut storage::Storage,
@@ -8706,6 +8797,26 @@ fn resume_from_storage(
     file_spans: &[FileSpan],
     resume: Option<&ResumeData>,
     cancel: &AtomicBool,
+) -> Result<ResumeStats, String> {
+    resume_from_storage_with_progress(
+        pieces,
+        storage,
+        base_piece_length,
+        file_spans,
+        resume,
+        cancel,
+        &mut |_, _| {},
+    )
+}
+
+fn resume_from_storage_with_progress(
+    pieces: &mut piece::PieceManager,
+    storage: &mut storage::Storage,
+    base_piece_length: u64,
+    file_spans: &[FileSpan],
+    resume: Option<&ResumeData>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(usize, u64),
 ) -> Result<ResumeStats, String> {
     let piece_count = pieces.piece_count();
     if piece_count == 0 {
@@ -8726,9 +8837,16 @@ fn resume_from_storage(
             {
                 // A crash may leave verified pieces on disk newer than the last
                 // resume snapshot. Recover them, not just the saved set bits.
-                return full_recheck(pieces, storage, base_piece_length, Some(cancel));
+                return full_recheck_with_progress(
+                    pieces,
+                    storage,
+                    base_piece_length,
+                    Some(cancel),
+                    on_progress,
+                );
             }
             let mut verifier = PieceVerifier::new(base_piece_length)?;
+            let mut last_report = Instant::now();
             for index in 0..piece_count {
                 if torrent_stop_requested(cancel) {
                     break;
@@ -8740,23 +8858,29 @@ fn resume_from_storage(
                 // survive bit rot or deliberate metadata restoration. Never
                 // advertise resumed data until its piece hash is verified.
                 let _ = verifier.verify(storage, pieces, index as u32)?;
+                if last_report.elapsed() >= TORRENT_LOOP_INTERVAL {
+                    on_progress(pieces.completed_pieces(), pieces.completed_bytes());
+                    last_report = Instant::now();
+                }
             }
+            on_progress(pieces.completed_pieces(), pieces.completed_bytes());
             return Ok(ResumeStats {
                 completed_bytes: pieces.completed_bytes(),
             });
         }
     }
-    // A new torrent whose files do not exist yet has nothing to verify.
-    let nothing_on_disk = (0..storage.file_count()).all(|index| {
-        storage
-            .file_path(index)
-            .and_then(|path| fs::metadata(path).ok())
-            .is_none_or(|metadata| metadata.len() == 0)
-    });
-    if nothing_on_disk {
+    // A new torrent whose files held no bytes before storage setup (including
+    // freshly preallocated files) has no existing payload to verify.
+    if !storage.had_existing_data() {
         return Ok(ResumeStats { completed_bytes: 0 });
     }
-    full_recheck(pieces, storage, base_piece_length, Some(cancel))
+    full_recheck_with_progress(
+        pieces,
+        storage,
+        base_piece_length,
+        Some(cancel),
+        on_progress,
+    )
 }
 
 fn full_recheck(
@@ -8765,13 +8889,35 @@ fn full_recheck(
     base_piece_length: u64,
     stop_flag: Option<&AtomicBool>,
 ) -> Result<ResumeStats, String> {
+    full_recheck_with_progress(
+        pieces,
+        storage,
+        base_piece_length,
+        stop_flag,
+        &mut |_, _| {},
+    )
+}
+
+fn full_recheck_with_progress(
+    pieces: &mut piece::PieceManager,
+    storage: &mut storage::Storage,
+    base_piece_length: u64,
+    stop_flag: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(usize, u64),
+) -> Result<ResumeStats, String> {
     let mut verifier = PieceVerifier::new(base_piece_length)?;
+    let mut last_report = Instant::now();
     for index in 0..pieces.piece_count() {
         if stop_flag.is_some_and(torrent_stop_requested) {
             break;
         }
         verifier.verify(storage, pieces, index as u32)?;
+        if last_report.elapsed() >= TORRENT_LOOP_INTERVAL {
+            on_progress(pieces.completed_pieces(), pieces.completed_bytes());
+            last_report = Instant::now();
+        }
     }
+    on_progress(pieces.completed_pieces(), pieces.completed_bytes());
     Ok(ResumeStats {
         completed_bytes: pieces.completed_bytes(),
     })
@@ -15160,6 +15306,7 @@ mod core_helpers_tests {
             torrent_bytes,
             download_dir,
             false,
+            false,
             &[],
         )?;
         Ok(meta.info_hash)
@@ -16198,6 +16345,76 @@ mod core_helpers_tests {
 
         assert_eq!(stats.completed_bytes, 0);
         assert!(!pieces.is_complete());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fresh_preallocated_zero_piece_torrent_skips_full_recheck() {
+        let root = temp_path("fresh-prealloc-skip");
+        fs::create_dir_all(&root).unwrap();
+        let zero_payload = vec![0u8; 16 * 1024];
+        let info = bencode::encode(&Value::Dict(vec![
+            (b"length".to_vec(), Value::Int(zero_payload.len() as i64)),
+            (b"name".to_vec(), Value::Bytes(b"zeros.bin".to_vec())),
+            (
+                b"piece length".to_vec(),
+                Value::Int(zero_payload.len() as i64),
+            ),
+            (
+                b"pieces".to_vec(),
+                Value::Bytes(sha1::sha1(&zero_payload).to_vec()),
+            ),
+        ]));
+        let torrent_bytes = wrap_torrent_with_info(&info, &[], &[]);
+        let meta = torrent::parse_torrent(&torrent_bytes).unwrap();
+        let spans = build_file_spans(&meta).unwrap();
+        let mut storage = storage::Storage::new(
+            &meta,
+            &root,
+            storage::StorageOptions {
+                preallocate: true,
+                write_cache_bytes: 0,
+            },
+        )
+        .unwrap();
+        assert!(!storage.had_existing_data());
+        let mut pieces = piece::PieceManager::new(&meta).unwrap();
+        let stats = resume_from_storage(
+            &mut pieces,
+            &mut storage,
+            meta.info.piece_length,
+            &spans,
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(stats.completed_bytes, 0);
+        assert!(!pieces.is_complete());
+        drop(storage);
+
+        // Reopening existing preallocated files without resume still verifies them.
+        let mut reopened = storage::Storage::new(
+            &meta,
+            &root,
+            storage::StorageOptions {
+                preallocate: true,
+                write_cache_bytes: 0,
+            },
+        )
+        .unwrap();
+        assert!(reopened.had_existing_data());
+        let mut reopened_pieces = piece::PieceManager::new(&meta).unwrap();
+        let verified = resume_from_storage(
+            &mut reopened_pieces,
+            &mut reopened,
+            meta.info.piece_length,
+            &spans,
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(verified.completed_bytes, zero_payload.len() as u64);
+        assert!(reopened_pieces.is_complete());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -19912,6 +20129,7 @@ fn resume_torrent(
             ui_state,
             request_from_session_entry(&entry, torrent_id),
             label,
+            Some(entry.info_hash),
         );
     }
     set_torrent_status_ui(
@@ -20184,6 +20402,7 @@ fn delete_torrent(
                     data,
                     &request.download_dir,
                     request.preallocate,
+                    false,
                     &legacy_renames,
                 )?;
             }
