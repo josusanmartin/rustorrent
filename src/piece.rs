@@ -697,13 +697,25 @@ impl PieceManager {
         if bitfield.len() != self.bitfield_len() {
             return None;
         }
-        let (&index, download) = self.downloads.iter().find(|(index, download)| {
-            let index = **index as usize;
-            self.pieces[index].is_candidate()
-                && bitfield_has(bitfield, index)
-                && download.owner.is_none_or(|owner| owner == peer_id)
-        })?;
-        let download_id = download.id;
+        let mut chosen: Option<(u32, u64, u8)> = None;
+        for (&index, download) in &self.downloads {
+            let idx = index as usize;
+            if !self.pieces[idx].is_candidate()
+                || !bitfield_has(bitfield, idx)
+                || download.owner.is_some_and(|owner| owner != peer_id)
+            {
+                continue;
+            }
+            if self.sequential {
+                chosen = Some((index, download.id, self.pieces[idx].priority));
+                break;
+            }
+            let priority = self.pieces[idx].priority;
+            if chosen.is_none_or(|(_, _, best_priority)| priority > best_priority) {
+                chosen = Some((index, download.id, priority));
+            }
+        }
+        let (index, download_id, _) = chosen?;
         let block = self.next_request_for_piece(index, false)?;
         Some(PeerBlockRequest { block, download_id })
     }
@@ -721,12 +733,16 @@ impl PieceManager {
         let index = idx as u32;
         let length = self.pieces[idx].length;
         let mut buffer = PieceBuffer::try_new(length, budgets)?;
-        if buffer.is_none() {
-            let victim = self.idle_downloads(now, true).next();
-            if let Some(victim) = victim {
-                self.reset_piece(victim)?;
-                buffer = PieceBuffer::try_new(length, budgets)?;
-            }
+        // When the adaptive torrent budget shrinks after peers leave or an idle
+        // short tail piece frees less than `length`, reclaiming one buffer may
+        // not be enough. Reclaim empty idle buffers first, then least-progressed
+        // stale buffers, until space is available or none remain.
+        while buffer.is_none() {
+            let Some(victim) = self.next_reclaim_victim(now, true) else {
+                break;
+            };
+            self.reset_piece(victim)?;
+            buffer = PieceBuffer::try_new(length, budgets)?;
         }
         let Some(buffer) = buffer else {
             return Ok(false);
@@ -761,10 +777,22 @@ impl PieceManager {
         })
     }
 
+    /// Chooses the lowest-cost idle buffer to evict: empty buffers with no
+    /// downloaded blocks first (oldest first), then stale partial buffers with
+    /// the fewest completed blocks (oldest first on ties).
+    fn next_reclaim_victim(&self, now: Instant, reclaim_empty: bool) -> Option<u32> {
+        self.idle_downloads(now, reclaim_empty)
+            .min_by_key(|&index| {
+                let piece = &self.pieces[index as usize];
+                let download = &self.downloads[&index];
+                (piece.done > 0, piece.done, download.last_progress, index)
+            })
+    }
+
     pub fn reap_idle_downloads(&mut self, now: Instant) {
-        // A torrent without useful peers still has to return its idle buffers
-        // to the global budget so other torrents can advance.
-        let idle: Vec<_> = self.idle_downloads(now, false).collect();
+        // Return both stale partial buffers and abandoned zero-progress buffers
+        // to the torrent and global budgets so other torrents do not starve.
+        let idle: Vec<_> = self.idle_downloads(now, true).collect();
         for index in idle {
             let _ = self.reset_piece(index);
         }
@@ -1822,6 +1850,159 @@ mod tests {
                 .index,
             1
         );
+    }
+
+    #[test]
+    fn shrinking_budget_reclaims_multiple_idle_buffers_in_one_step() {
+        let length = 2 * BLOCK_LEN;
+        let allocation = length as usize + 2;
+        let global = Arc::new(PieceBufferBudget::new(4 * allocation));
+        let torrent = Arc::new(PieceBufferBudget::new(4 * allocation));
+        let budgets = PieceBufferBudgets::new(Arc::clone(&global), Arc::clone(&torrent));
+        let meta = dummy_meta(4, length as u64, 4 * length as u64);
+        let mut manager = PieceManager::new(&meta).unwrap();
+        let now = Instant::now();
+
+        // Start 3 buffers, then release all requests on pieces 0 and 1 so they
+        // sit idle and empty while piece 2 remains active.
+        let p0 = [0x80];
+        let p1 = [0x40];
+        let p2 = [0x20];
+        let p3 = [0x10];
+        assert!(manager.start_peer_download(1, &p0, &budgets, now).unwrap());
+        let r0 = manager.request_buffered_block(1, &p0).unwrap();
+        assert!(manager.start_peer_download(2, &p1, &budgets, now).unwrap());
+        let r1 = manager.request_buffered_block(2, &p1).unwrap();
+        assert!(manager.start_peer_download(3, &p2, &budgets, now).unwrap());
+        let _r2 = manager.request_buffered_block(3, &p2).unwrap();
+        manager.release_peer_block(r0);
+        manager.release_peer_block(r1);
+        assert_eq!(torrent.used(), 3 * allocation);
+
+        // Peer count drops: budget shrinks to 2 pieces (below current 3 used).
+        budgets.set_torrent_limit(2 * allocation);
+        // Reclaiming only 1 idle buffer would leave 2 used and still fail;
+        // reclaiming both idle buffers lets piece 3 start immediately.
+        assert!(manager.start_peer_download(4, &p3, &budgets, now).unwrap());
+        assert_eq!(torrent.used(), 2 * allocation);
+        assert_eq!(
+            manager.request_buffered_block(4, &p3).unwrap().block.index,
+            3
+        );
+        // Stale replies for reclaimed pieces must be ignored.
+        assert!(manager
+            .receive_peer_block(r0, 1, &vec![7; BLOCK_LEN as usize], now)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn memory_pressure_evicts_empty_idle_buffers_before_stale_partial_progress() {
+        let length = 2 * BLOCK_LEN;
+        let allocation = length as usize + 2;
+        let budgets = PieceBufferBudgets::new(
+            Arc::new(PieceBufferBudget::new(2 * allocation)),
+            Arc::new(PieceBufferBudget::new(2 * allocation)),
+        );
+        let meta = dummy_meta(3, length as u64, 3 * length as u64);
+        let mut manager = PieceManager::new(&meta).unwrap();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(31);
+        let p0 = [0x80];
+        let p1 = [0x40];
+        let p2 = [0x20];
+
+        // Piece 0 has 1 verified block received (stale later), piece 1 is empty and idle.
+        assert!(manager.start_peer_download(1, &p0, &budgets, now).unwrap());
+        let b0 = manager.request_buffered_block(1, &p0).unwrap();
+        manager
+            .receive_peer_block(b0, 1, &vec![1; BLOCK_LEN as usize], now)
+            .unwrap();
+        assert!(manager.start_peer_download(2, &p1, &budgets, now).unwrap());
+        let b1 = manager.request_buffered_block(2, &p1).unwrap();
+        manager.release_peer_block(b1);
+
+        assert!(manager
+            .start_peer_download(3, &p2, &budgets, later)
+            .unwrap());
+        // Empty piece 1 should be evicted while piece 0's partial progress stays.
+        assert!(manager.peer_request_is_current(b0));
+        assert!(!manager.peer_request_is_current(b1));
+    }
+
+    #[test]
+    fn reap_idle_downloads_frees_empty_buffers_for_other_torrents_immediately() {
+        let length = 2 * BLOCK_LEN;
+        let allocation = length as usize + 2;
+        let global = Arc::new(PieceBufferBudget::new(allocation));
+        let b1 = PieceBufferBudgets::new(
+            Arc::clone(&global),
+            Arc::new(PieceBufferBudget::new(allocation)),
+        );
+        let b2 = PieceBufferBudgets::new(
+            Arc::clone(&global),
+            Arc::new(PieceBufferBudget::new(allocation)),
+        );
+        let meta = dummy_meta(1, length as u64, length as u64);
+        let mut first = PieceManager::new(&meta).unwrap();
+        let mut second = PieceManager::new(&meta).unwrap();
+        let now = Instant::now();
+        let all = [0x80];
+
+        assert!(first.start_peer_download(1, &all, &b1, now).unwrap());
+        let req = first.request_buffered_block(1, &all).unwrap();
+        first.release_peer_block(req);
+        assert!(!second.start_peer_download(2, &all, &b2, now).unwrap());
+
+        first.reap_idle_downloads(now);
+        assert_eq!(global.used(), 0);
+        assert!(second.start_peer_download(2, &all, &b2, now).unwrap());
+    }
+
+    #[test]
+    fn request_buffered_block_skips_fully_requested_piece_and_prefers_high_priority() {
+        let length = BLOCK_LEN;
+        let allocation = length as usize + 1;
+        let budgets = PieceBufferBudgets::new(
+            Arc::new(PieceBufferBudget::new(3 * allocation)),
+            Arc::new(PieceBufferBudget::new(3 * allocation)),
+        );
+        let meta = dummy_meta(3, length as u64, 3 * length as u64);
+        let mut manager = PieceManager::new(&meta).unwrap();
+        let now = Instant::now();
+
+        // Buffer pieces 0, 1, 2; saturate piece 0 and mark piece 2 high priority.
+        assert!(manager
+            .start_peer_download(1, &[0x80], &budgets, now)
+            .unwrap());
+        let r0 = manager.request_buffered_block(1, &[0x80]).unwrap();
+        assert!(manager
+            .start_peer_download(2, &[0x40], &budgets, now)
+            .unwrap());
+        assert!(manager
+            .start_peer_download(3, &[0x20], &budgets, now)
+            .unwrap());
+        manager
+            .set_piece_priorities(&[PRIORITY_NORMAL, PRIORITY_NORMAL, PRIORITY_HIGH])
+            .unwrap();
+
+        let all = [0xe0];
+        let picked = manager.request_buffered_block(4, &all).unwrap();
+        assert_eq!(picked.block.index, 2);
+        let next = manager.request_buffered_block(4, &all).unwrap();
+        assert_eq!(next.block.index, 1);
+
+        // Releasing r0 makes piece 0 available again and keeps counters exact.
+        manager.release_peer_block(r0);
+        let retry = manager.request_buffered_block(4, &all).unwrap();
+        assert_eq!(retry.block.index, 0);
+        assert_eq!(manager.remaining_blocks(), 3);
+        manager
+            .set_piece_priorities(&[PRIORITY_SKIP, PRIORITY_NORMAL, PRIORITY_HIGH])
+            .unwrap();
+        assert_eq!(manager.wanted_pieces(), 2);
+        assert_eq!(manager.remaining_blocks(), 2);
+        assert!(!manager.peer_request_is_current(retry));
     }
 
     #[test]

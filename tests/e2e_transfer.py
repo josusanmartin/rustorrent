@@ -440,6 +440,88 @@ class TransferTests(unittest.TestCase):
             data.seek(7 * length)
             self.assertEqual(data.read(), payload)
 
+    def test_two_large_torrents_under_churn_stalls_and_corrupt_blocks_make_progress(self):
+        self.app.stop()
+        self.app.start(['--max-active', '2', '--max-peers', '16', '--max-peers-torrent', '8'])
+        piece_len = 2 * 1024 * 1024
+        good_a = [bytes([0x10 + i]) * piece_len for i in range(4)]
+        good_b = [bytes([0x50 + i]) * piece_len for i in range(4)]
+        info_a = {
+            b'name': b'pressure-a.bin',
+            b'length': 4 * piece_len,
+            b'piece length': piece_len,
+            b'pieces': b''.join(hashlib.sha1(p).digest() for p in good_a),
+            b'private': 1,
+        }
+        info_b = {
+            b'name': b'pressure-b.bin',
+            b'length': 4 * piece_len,
+            b'piece length': piece_len,
+            b'pieces': b''.join(hashlib.sha1(p).digest() for p in good_b),
+            b'private': 1,
+        }
+        hash_a = hashlib.sha1(bencode(info_a)).digest()
+        hash_b = hashlib.sha1(bencode(info_b)).digest()
+        tid_a = self.app.add(bencode({b'info': info_a}))
+        tid_b = self.app.add(bencode({b'info': info_b}))
+
+        with ExitStack() as stack:
+            # Torrent A: 2 peers open pieces 0 and 1, stall/choke and disconnect.
+            for idx in (0, 1):
+                churn = stack.enter_context(self.app.peer(hash_a))
+                send(churn, 5, bytes([0x80 >> idx]))
+                send(churn, 1)
+                self.assertEqual(next_block_request(churn)[0], idx)
+                send(churn, 0)  # choke before sending any data
+                churn.close()
+
+            # Torrent A: corrupt peer delivers bad data for piece 2; must be rejected.
+            corrupt = stack.enter_context(self.app.peer(hash_a))
+            send(corrupt, 5, b'\x20')
+            send(corrupt, 1)
+            for _ in range(piece_len // 16384):
+                index, begin, size = next_block_request(corrupt)
+                self.assertEqual(index, 2)
+                send(corrupt, 7, struct.pack('!II', index, begin) + b'\xff' * size)
+            corrupt.close()
+
+            # Disjoint honest peers deliver piece 2 on A (recovering from corrupt
+            # single-source attempt) and piece 3 on B concurrently.
+            honest_a = stack.enter_context(self.app.peer(hash_a))
+            honest_b = stack.enter_context(self.app.peer(hash_b))
+            send(honest_a, 5, b'\x20')
+            send(honest_a, 1)
+            send(honest_b, 5, b'\x10')
+            send(honest_b, 1)
+
+            errors = []
+
+            def serve(sock, expected_index, payload):
+                try:
+                    for _ in range(piece_len // 16384):
+                        index, begin, size = next_block_request(sock)
+                        self.assertEqual(index, expected_index)
+                        send(sock, 7, struct.pack('!II', index, begin) + payload[begin:begin + size])
+                except Exception as err:
+                    errors.append(str(err))
+
+            ta = threading.Thread(target=serve, args=(honest_a, 2, good_a[2]))
+            tb = threading.Thread(target=serve, args=(honest_b, 3, good_b[3]))
+            ta.start()
+            tb.start()
+            ta.join(timeout=20)
+            tb.join(timeout=20)
+            self.assertEqual(errors, [])
+            wait_for(lambda: self.app.torrent(tid_a)['completed_bytes'] == piece_len)
+            wait_for(lambda: self.app.torrent(tid_b)['completed_bytes'] == piece_len)
+
+        with (self.app.root / 'pressure-a.bin').open('rb') as data:
+            data.seek(2 * piece_len)
+            self.assertEqual(data.read(piece_len), good_a[2])
+        with (self.app.root / 'pressure-b.bin').open('rb') as data:
+            data.seek(3 * piece_len)
+            self.assertEqual(data.read(piece_len), good_b[3])
+
     def test_stopping_a_rate_limited_upload_releases_the_peer(self):
         torrent, info_hash, _ = make_torrent()
         (self.app.root / 'fixture.bin').write_bytes(PAYLOAD)
