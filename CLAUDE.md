@@ -56,6 +56,6 @@ A test script takes an optional binary path as its first argument, for example `
 1. Bump `version` in `Cargo.toml`, then run `cargo update -p rustorrent --offline`.
 2. Regenerate the license notice: `cargo about generate --locked --all-features --fail about.hbs --output-file THIRD_PARTY_LICENSES.html`. CI fails if it is stale.
 3. Write `docs/releases/v<version>.md`, following the previous one.
-4. Merge to `master` once CI is green, then run the **Release** workflow (`.github/workflows/release.yml`) on `master` with input `tag` set to `v<version>`. It builds the arm64 and universal DMGs and ZIPs, the Linux tarball and `SHA256SUMS.txt`, and publishes a pre-release. It fails if the arm64 DMG reaches 1 MB.
+4. Merge to `master` once CI is green, then run the **Release** workflow (`.github/workflows/release.yml`) on `master` with input `tag` set to `v<version>`. It publishes the arm64 and universal DMGs and ZIPs, the Linux tarball and `SHA256SUMS.txt`. A tag containing a hyphen creates a prerelease. A plain version such as `v0.2.0` creates a stable release. The workflow fails if the arm64 DMG reaches 1 MB.
 
 The app is ad-hoc signed only; it is not Developer ID signed or notarized.
