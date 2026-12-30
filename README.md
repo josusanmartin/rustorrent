@@ -4,8 +4,9 @@
 
 # Rustorrent
 
-**A fast, private BitTorrent client in a download under 1 MB.**<br>
-Web, terminal and command-line interfaces, and no runtime dependencies.
+**A compact BitTorrent client with a built-in web interface, terminal UI and command line.**
+
+[Download for macOS or Linux](https://github.com/josusanmartin/rustorrent/releases) · [Build for Windows](windows/README.md)
 
 [![CI](https://github.com/josusanmartin/rustorrent/actions/workflows/ci.yml/badge.svg)](https://github.com/josusanmartin/rustorrent/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2563eb.svg)](LICENSE)
@@ -32,8 +33,8 @@ Web, terminal and command-line interfaces, and no runtime dependencies.
 <td width="33%" valign="top">
 
 ### 🪶 Tiny and self-contained
-The whole app downloads in under 1 MB (789 KB for Apple silicon, 816 KB for Linux) as one
-executable, with no installer, runtime or database.
+The Apple silicon disk image is under 1 MB. The Rust executable includes the web interface
+and needs no separate web server or database.
 Bencode, SHA-1/SHA-256, HTTP, DHT, uTP, encryption and the web interface are all written in this
 repository.
 
@@ -423,8 +424,8 @@ Optional features: `udp_tracker`, `dht`, `lpd`, `utp`, `mse`, `natpmp`, `upnp`, 
 
 The release profile optimises for size: `opt-level = "z"`, LTO, one codegen unit, abort on panic
 and stripped symbols, with integer-overflow checks kept on. `build.rs` gzips the web interface
-and the search runtime at build time. The result is a 1.6 MB executable that compresses to under
-1 MB: Beta 2 ships as a 789 KB Apple silicon DMG and an 816 KB Linux archive.
+and the search runtime at build time. CI checks that the Apple silicon DMG stays below
+1,000,000 bytes.
 
 **macOS app:** `./macos/package_app.sh --universal --dmg` builds an ad-hoc signed universal
 `Rustorrent.app` with a native window and a disk image.
@@ -466,8 +467,8 @@ JavaScript and icons. More background: [design notes](DESIGN.md) ·
 [audit report](docs/AUDIT_REPORT_2026-09-26.md) · [beta readiness](docs/BETA_READINESS.md).
 
 > [!WARNING]
-> Rustorrent is prerelease software. Search plugins are third-party Python programs that run with
-> your privileges; review a plugin before installing it.
+> Search plugins are third-party Python programs that run with your account's privileges.
+> Review each plugin before installing it.
 
 ## License
 
