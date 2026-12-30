@@ -377,6 +377,7 @@ const TRACKER_STOPPED_WAIT_BUDGET: Duration = Duration::from_secs(2);
 const TRACKER_ANNOUNCE_POLL: Duration = Duration::from_millis(150);
 const TORRENT_LOOP_INTERVAL: Duration = Duration::from_millis(200);
 const PEER_QUEUE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const PEER_WORKER_IDLE_RETIRE: Duration = Duration::from_secs(2);
 const STARTUP_BURST_MIN_WORKERS: usize = 24;
 const STARTUP_BURST_MAX_WORKERS: usize = 120;
 const STARTUP_BURST_MULTIPLIER: usize = 3;
@@ -3563,7 +3564,11 @@ fn add_command_request(
             let name = String::from_utf8_lossy(&meta.info.name).into_owned();
             (meta.info_hash, name)
         }
-        TorrentSource::Magnet(magnet) => (parse_magnet(magnet)?.info_hash, "magnet link".into()),
+        TorrentSource::Magnet(magnet) => {
+            let hash = parse_magnet(magnet)?.info_hash;
+            let label = label_for_source(&source);
+            (hash, label)
+        }
         TorrentSource::Path(_) => return Err("unsupported torrent source".to_string()),
     };
     if is_duplicate_torrent(registry, queue, session_store, in_flight, info_hash) {
@@ -4386,6 +4391,19 @@ fn torrent_piece_buffer_bytes(piece_length: u64, active_peers: usize) -> usize {
     BASE_TORRENT_PIECE_BUFFER_BYTES.max(piece_bytes * active_peers.min(MAX_PIECE_BUFFER_PEERS))
 }
 
+fn outbound_peer_worker_target(
+    paused: bool,
+    inflight: usize,
+    queued: usize,
+    limit: usize,
+) -> usize {
+    if paused {
+        0
+    } else {
+        inflight.saturating_add(queued).min(limit)
+    }
+}
+
 fn run_torrent_once(
     request: TorrentRequest,
     runtime: &TorrentRuntime,
@@ -4952,24 +4970,6 @@ fn run_torrent_once(
             };
             per_torrent_slots.set_max(live_target);
             inbound_slots.set_max(desired_workers);
-            while context.peer_workers.load(Ordering::SeqCst) < live_target {
-                let worker_context = Arc::clone(&context);
-                let worker_connect_cfg = connect_cfg.clone();
-                context.peer_workers.fetch_add(1, Ordering::SeqCst);
-                let spawn_result = spawn_worker(
-                    format!("peer-{torrent_id}-{}", handles.len()),
-                    PEER_THREAD_STACK,
-                    Box::new(move || peer_worker_loop(&worker_context, &worker_connect_cfg)),
-                );
-                match spawn_result {
-                    Ok(handle) => handles.push(handle),
-                    Err(err) => {
-                        context.peer_workers.fetch_sub(1, Ordering::SeqCst);
-                        log_warn!("peer worker could not start: {err}");
-                        break;
-                    }
-                }
-            }
 
             for addr in context.holepunch.take_connects() {
                 spawn_holepunch_connect(&context, &connect_cfg, addr);
@@ -5028,6 +5028,7 @@ fn run_torrent_once(
             let (known_count, queue_len) = {
                 let mut q = lock_or_recover(&peer_queue);
                 q.set_complete(is_complete);
+                q.promote_ready();
                 (q.known_len(), q.len())
             };
             let active_count = active_peers.load(Ordering::SeqCst);
@@ -5187,6 +5188,29 @@ fn run_torrent_once(
                         }
                     }
                     round = None;
+                }
+            }
+
+            let desired_live_workers = {
+                let q = lock_or_recover(&peer_queue);
+                outbound_peer_worker_target(paused, q.inflight_len(), q.len(), live_target)
+            };
+            while context.peer_workers.load(Ordering::SeqCst) < desired_live_workers {
+                let worker_context = Arc::clone(&context);
+                let worker_connect_cfg = connect_cfg.clone();
+                context.peer_workers.fetch_add(1, Ordering::SeqCst);
+                let spawn_result = spawn_worker(
+                    format!("peer-{torrent_id}-{}", handles.len()),
+                    PEER_THREAD_STACK,
+                    Box::new(move || peer_worker_loop(&worker_context, &worker_connect_cfg)),
+                );
+                match spawn_result {
+                    Ok(handle) => handles.push(handle),
+                    Err(err) => {
+                        context.peer_workers.fetch_sub(1, Ordering::SeqCst);
+                        log_warn!("peer worker could not start: {err}");
+                        break;
+                    }
                 }
             }
 
@@ -7206,6 +7230,10 @@ impl PeerQueue {
         self.queue.len()
     }
 
+    fn inflight_len(&self) -> usize {
+        self.inflight.len()
+    }
+
     fn known_len(&self) -> usize {
         self.known.len()
     }
@@ -8618,8 +8646,9 @@ fn spawn_holepunch_connect(
 }
 
 fn peer_worker_loop(ctx: &TorrentContext, connect_cfg: &ConnectionConfig) {
+    let mut idle_since: Option<Instant> = None;
     loop {
-        if torrent_stop_requested(&ctx.stop_requested) {
+        if torrent_stop_requested(&ctx.stop_requested) || torrent_paused(&ctx.paused) {
             break;
         }
         // Retire surplus workers (for example after the startup burst)
@@ -8637,9 +8666,14 @@ fn peer_worker_loop(ctx: &TorrentContext, connect_cfg: &ConnectionConfig) {
         }
 
         let Some(addr) = lock_or_recover(&ctx.peer_queue).pop() else {
+            let started = *idle_since.get_or_insert_with(Instant::now);
+            if started.elapsed() >= PEER_WORKER_IDLE_RETIRE {
+                break;
+            }
             sleep_with_shutdown_or_stop(PEER_QUEUE_POLL_INTERVAL, &ctx.stop_requested);
             continue;
         };
+        idle_since = None;
 
         if !ctx.torrent_peer_slots.acquire(&ctx.stop_requested) {
             lock_or_recover(&ctx.peer_queue).finish(addr);
@@ -16733,6 +16767,35 @@ mod core_helpers_tests {
         peer_worker_loop(&context, &cfg);
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(context.peer_workers.load(Ordering::SeqCst), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn outbound_worker_target_scales_with_queued_and_inflight_peers() {
+        assert_eq!(outbound_peer_worker_target(false, 0, 0, 120), 0);
+        assert_eq!(outbound_peer_worker_target(true, 4, 20, 120), 0);
+        assert_eq!(outbound_peer_worker_target(false, 3, 5, 120), 8);
+        assert_eq!(outbound_peer_worker_target(false, 10, 200, 120), 120);
+    }
+
+    #[test]
+    fn paused_peer_worker_retires_immediately() {
+        let root = temp_path("peer-worker-paused-retire");
+        fs::create_dir_all(&root).unwrap();
+        let context = make_test_context(38, &root);
+        context.torrent_peer_slots.set_max(8);
+        context.peer_workers.store(1, Ordering::SeqCst);
+        context.paused.store(true, Ordering::SeqCst);
+        let cfg = ConnectionConfig {
+            encryption: EncryptionMode::Disable,
+            utp: None,
+            ip_filter: None,
+            proxy: None,
+        };
+        let started = Instant::now();
+        peer_worker_loop(&context, &cfg);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(context.peer_workers.load(Ordering::SeqCst), 0);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -187,10 +187,10 @@ const LABELS={'fetching metadata':'Metadata',announcing:'Connecting','waiting fo
 // Derives the one visible state of a transfer from the raw engine status.
 function infoOf(t){
   const s=t.status||'',done=(t.total_pieces>0&&t.completed_pieces>=t.total_pieces)||(t.total_bytes>0&&t.completed_bytes>=t.total_bytes);
-  const stopping=s==='stopping',resume=!!t.paused||s==='stopped'||s==='shutdown';
+  const stopping=s==='stopping',errored=/error|failed/.test(s),resume=!!t.paused||s==='stopped'||s==='shutdown'||errored;
   let k='downloading',label=LABELS[s]||(s&&s[0].toUpperCase()+s.slice(1))||'Downloading',note;
-  if(resume||s==='paused'||stopping){k='paused';label=stopping?'Stopping':s==='paused'||t.paused?'Paused':'Stopped'}
-  else if(/error|failed/.test(s)){k='error';label='Error'}
+  if(errored){k='error';label='Error'}
+  else if(resume||s==='paused'||stopping){k='paused';label=stopping?'Stopping':s==='paused'||t.paused?'Paused':'Stopped'}
   else if(s==='queued'){k='queued';label='Queued'}
   else if(done){k='seeding';label='Seeding'}
   if(k==='paused')note=stopping?'Stopping…':label;
@@ -286,7 +286,7 @@ function updateRow(r,t){
   bar(r.fill,r.pct,s.pct);
   cellText(r.dl,rate(t.download_rate_bps));cellText(r.ul,rate(t.upload_rate_bps));
   cellText(r.eta,s.k==='downloading'&&t.download_rate_bps>0?dur(t.eta_secs):'–');cellText(r.ratio,ratioText(t));
-  const label=s.resume?'Resume':'Pause',lock=s.stopping?'Transfer is stopping':s.init?'Available once the transfer has started':'';
+  const label=s.k==='error'?'Retry':s.resume?'Resume':'Pause',lock=s.stopping?'Transfer is stopping':s.init?'Available once the transfer has started':'';
   if(r.mode!==label){r.mode=label;r.toggle.replaceChildren(icon(s.resume?'play':'pause'));attr(r.toggle,'aria-label',label)}
   r.toggle.disabled=!!lock;attr(r.toggle,'title',lock||label);
   const err=s.k==='error'?t.last_error||'This transfer stopped because of an error.':'';
